@@ -49,7 +49,8 @@ function coldRun(t, selector = 'startup:cold', deploy = false) {
   const setOwner = (pid, creation) => fs.writeFileSync(active, JSON.stringify({ root, pid, creation, cold: true }));
   setOwner(12345, 'gone');
   const info = { userSid, bootId: 'after', creationFileTime100ns: 'current' };
-  const launches = [], registry = [];
+  const launches = [], registry = [], desktop = [];
+  let holdingDesktop = false;
   const ops = {
     inspect(pid) {
       if (pid !== undefined) throw Error('No such process');
@@ -57,10 +58,22 @@ function coldRun(t, selector = 'startup:cold', deploy = false) {
     },
     runtimePathsMatch: () => true,
     assertDesktop() {},
+    async holdDesktop() {
+      assert.equal(holdingDesktop, false);
+      holdingDesktop = true;
+      desktop.push('start');
+      const check = () => assert.equal(holdingDesktop, true);
+      return {
+        check,
+        async verify() { check(); desktop.push('verify'); },
+        async stop() { check(); holdingDesktop = false; desktop.push('stop'); }
+      };
+    },
     waitIdle: async (_file, check) => { check(); return info; },
     sleep: async (_ms, check) => check(),
     reboot: async () => assert.fail('Unexpected reboot'),
     launch: async (target, step, profile) => {
+      assert.equal(holdingDesktop, step.phase === 'warm');
       if (deploy) {
         assert.equal(target.executable, path.join(dist, 'electron.exe'));
         assert.equal(path.dirname(profile), path.join(run.workRoot, 'profiles'));
@@ -70,17 +83,19 @@ function coldRun(t, selector = 'startup:cold', deploy = false) {
     },
     startup: async action => { registry.push(action); }
   };
-  return { run, info, ops, active, launches, registry, setOwner };
+  return { run, info, ops, active, launches, registry, desktop, setOwner };
 }
 
 test('continuation samples once on a new boot, then runs warm and resource steps on that boot', async t => {
-  const { run, info, ops, active, launches, registry } = coldRun(t, 'all', true);
+  const { run, info, ops, active, launches, registry, desktop } = coldRun(t, 'all', true);
   info.bootId = 'before';
   assert.equal(await execute(run, () => {}, true, ops), false);
   assert.deepEqual(launches, []);
   info.bootId = 'after';
   assert.equal(await execute(run, () => {}, true, ops), true);
   assert.deepEqual(launches, run.steps.map(step => step.phase));
+  const warm = launches.filter(phase => phase === 'warm').length;
+  assert.deepEqual(desktop, ['start', ...Array(2 * warm).fill('verify'), 'stop']);
   const messages = fs.readFileSync(detailPath(run.root, 'logs', 'events.ndjson'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line).message);
   assert.ok(messages.includes(`Idle check complete. Starting [1/${run.steps.length}] cold target-1 sample 1/1`));
@@ -95,6 +110,56 @@ test('continuation samples once on a new boot, then runs warm and resource steps
   assert.equal(fs.existsSync(run.deployRoot), false);
   assert.equal(fs.existsSync(run.workRoot), false);
   assert.equal(fs.existsSync(run.config.deployTo), true);
+});
+
+test('STOP during a warm launch discards the sample and releases the desktop guard', async t => {
+  const { run, info, ops, desktop } = coldRun(t, 'startup:warm');
+  run.lastBoot = info.bootId;
+  const launch = ops.launch;
+  ops.launch = async (...args) => {
+    const sample = await launch(...args);
+    fs.writeFileSync(detailPath(run.root, 'STOP'), '');
+    return sample;
+  };
+  assert.equal(await execute(run, () => {}, false, ops), true);
+  assert.equal(run.status, 'interrupted');
+  assert.equal(run.failure.code, 'INTERRUPTED');
+  assert.equal(run.next, 0);
+  assert.deepEqual(desktop, ['start', 'verify', 'verify', 'stop']);
+  const sample = JSON.parse(fs.readFileSync(detailPath(run.root, 'samples', run.steps[0].id + '.json')));
+  assert.equal(sample.valid, false);
+  assert.deepEqual(sample.metrics, {});
+});
+
+test('a session lock detected after warm launch invalidates its sample and releases the guard', async t => {
+  const { run, info, ops, desktop } = coldRun(t, 'startup:warm');
+  run.lastBoot = info.bootId;
+  const hold = ops.holdDesktop;
+  ops.holdDesktop = async () => {
+    const guard = await hold();
+    const verify = guard.verify;
+    let locked = false;
+    return {
+      ...guard,
+      async verify() {
+        await verify();
+        if (desktop.filter(event => event === 'verify').length === 2) locked = true;
+        this.check();
+      },
+      check() {
+        if (locked) throw Error('Windows session locked during warm startup.');
+        guard.check();
+      }
+    };
+  };
+  assert.equal(await execute(run, () => {}, false, ops), true);
+  assert.equal(run.status, 'failed');
+  assert.match(run.failure.message, /Windows session locked/);
+  assert.equal(run.next, 0);
+  assert.deepEqual(desktop, ['start', 'verify', 'verify', 'stop']);
+  const sample = JSON.parse(fs.readFileSync(detailPath(run.root, 'samples', run.steps[0].id + '.json')));
+  assert.equal(sample.valid, false);
+  assert.deepEqual(sample.metrics, {});
 });
 
 test('a live continuation keeps ownership; an abandoned claim honors STOP and cleans up', async t => {

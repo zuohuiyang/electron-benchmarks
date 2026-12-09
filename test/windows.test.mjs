@@ -1,11 +1,49 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { powershell, updateStartupEntry, waitForIdleReadings } from '../dist/windows.js';
+import { holdDesktop, powershell, updateStartupEntry, waitForIdleReadings } from '../dist/windows.js';
+
+test('desktop guard waits for readiness, can be reopened, and closes its helper on EOF', async () => {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let helper;
+    const desktop = await holdDesktop(undefined, (_file, args, options) => {
+      assert.deepEqual(args, ['--hold-desktop']);
+      assert.equal(options.detached, true);
+      helper = spawn(process.execPath, ['-e', `
+        process.stdin.on('data', () => console.log('unlocked'));
+        process.stdin.on('end', () => { process.exitCode = 0; });
+        console.log('ready');
+      `], options);
+      return helper;
+    });
+    try { await desktop.verify(); }
+    finally { await desktop.stop(); }
+    assert.equal(helper.exitCode, 0);
+  }
+});
+
+test('desktop guard reports a native lock failure before readiness or during sampling', async () => {
+  const withHelper = script => holdDesktop(undefined, (_file, _args, options) =>
+    spawn(process.execPath, ['-e', script], options));
+  await assert.rejects(withHelper("console.error('Windows session is locked.'); process.exitCode = 1;"),
+    /Windows session is locked/);
+  const desktop = await withHelper(`
+    process.stdin.once('data', () => {
+      console.error('Windows session locked during warm startup.');
+      process.stdin.destroy();
+      process.exitCode = 1;
+    });
+    console.log('ready');
+  `);
+  try {
+    await assert.rejects(desktop.verify(), /Windows session locked during warm startup/);
+    assert.throws(desktop.check, /Windows session locked during warm startup/);
+  } finally { await desktop.stop(); }
+});
 
 test('idle progress follows boot time, recent CPU readings and consecutive qualifying readings', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-idle-'));

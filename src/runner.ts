@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { phasesFor, plan, validateConfig } from './config.js';
-import { PRESET, type Config, type Run } from './model.js';
+import { PRESET, type Config, type Run, type Sample } from './model.js';
 import { atomicJson, readJson, writeNewJson, manifest, verifyManifest, sha256, isWithin } from './files.js';
-import { TOOL_ROOT, localRoot, inspect, environment, assertDesktop, waitIdle, sleep, startup, startupCommand, reboot } from './windows.js';
+import { TOOL_ROOT, localRoot, inspect, environment, assertDesktop, holdDesktop, waitIdle, sleep, startup, startupCommand, reboot } from './windows.js';
 import { copyTarget, resolveTarget, verifyTarget } from './targets.js';
 import { launch } from './launch.js';
 import { report } from './report.js';
@@ -176,9 +176,21 @@ export interface QueueRuntime extends Pick<Run, 'toolRoot' | 'toolManifest' | 'n
   queue: string;
 }
 
+type DesktopGuard = Awaited<ReturnType<typeof holdDesktop>>;
+
+async function verifyWarmSample(sample: Sample, desktop: DesktopGuard, check: () => void): Promise<void> {
+  try { await desktop.verify(); check(); }
+  catch (error) {
+    sample.valid = false;
+    sample.error = failure(error, 'MEASUREMENT_FAILED', 'measurement').message;
+    sample.metrics = {};
+  }
+}
+
 export async function prepare(config: Config, check: () => void, runtime?: QueueRuntime): Promise<Run> {
   validateConfig(config);
-  const cold = phasesFor(config.test).includes('cold');
+  const phases = phasesFor(config.test);
+  const cold = phases.includes('cold');
   if (config.out && fs.existsSync(config.out)) throw new BenchmarkError('OUTPUT_EXISTS', 'input', `Output already exists: ${config.out}`);
   let env: Record<string, unknown>, native;
   try { env = await environment(); check(); native = inspect(); assertDesktop(native); }
@@ -187,7 +199,8 @@ export async function prepare(config: Config, check: () => void, runtime?: Queue
   const root = createOutputRoot(config, localRoot(), started);
   fs.mkdirSync(detailPath(root)); fs.mkdirSync(detailPath(root, 'samples')); fs.mkdirSync(detailPath(root, 'logs'));
   await claim(root, cold, runtime?.queue);
-  let run: Run | undefined, workRoot: string | undefined, deployRoot: string | undefined;
+  let run: Run | undefined, workRoot: string | undefined, deployRoot: string | undefined, desktop: DesktopGuard | undefined;
+  const checkPreflight = () => { check(); desktop?.check(); };
   try {
     workRoot = createWorkRoot();
     if (isWithin(workRoot, root) || isWithin(root, workRoot)) throw Error('Results and runtime workspace must be separate.');
@@ -211,14 +224,21 @@ export async function prepare(config: Config, check: () => void, runtime?: Queue
     }
     else if (cold) freezeColdRuntime(run);
     else run.toolManifest = ['dist', 'harness', 'native'].flatMap(dir => manifest(path.join(TOOL_ROOT, dir)).map(entry => ({ ...entry, path: `${dir}/${entry.path}` })));
+    check();
+    if (phases.includes('warm')) desktop = await holdDesktop(run.toolRoot);
     for (const target of targets) {
-      check();
+      checkPreflight();
       log(run, `Copying runtime files for ${target.id}`);
       copyTarget(target, run.deployRoot ?? run.workRoot);
-      check();
+      checkPreflight();
       log(run, `Preflight ${target.id}: ${target.executable}`);
       fs.mkdirSync(target.profileTemplate);
-      const sample = await launch(target, { id: `preflight-${target.id}`, phase: 'warm', target: targets.indexOf(target), round: 0, warmup: true }, target.profileTemplate, check, run.toolRoot);
+      if (desktop) {
+        await desktop.verify();
+        checkPreflight();
+      }
+      const sample = await launch(target, { id: `preflight-${target.id}`, phase: 'warm', target: targets.indexOf(target), round: 0, warmup: true }, target.profileTemplate, checkPreflight, run.toolRoot);
+      if (desktop) await verifyWarmSample(sample, desktop, checkPreflight);
       writeNewJson(detailPath(root, 'logs', `${sample.step.id}.json`), sample);
       if (!sample.valid) { check(); throw new BenchmarkError('PREFLIGHT_FAILED', 'prepare', `Preflight failed: ${sample.error}`); }
       const versions = (sample.raw.events as Record<string, any>[]).find(e => e.event === 'diagnostics')?.versions;
@@ -227,6 +247,7 @@ export async function prepare(config: Config, check: () => void, runtime?: Queue
       if (/^\d/.test(target.input) && target.input !== target.version) throw Error(`Downloaded version mismatch: ${target.input} / ${target.version}`);
       verifyTarget(target);
     }
+    await desktop?.stop();
     writeNewJson(detailPath(root, 'plan.json'), frozenPlan(run));
     run.planSha256 = sha256(detailPath(root, 'plan.json')); save(run);
     log(run, `Baseline: ${targets[0].id}\nTargets: ${targets.map(t => `${t.id}=${t.version}`).join(', ')}\nOutput: ${root}`);
@@ -241,6 +262,7 @@ export async function prepare(config: Config, check: () => void, runtime?: Queue
     }
     return run;
   } catch (error) {
+    await desktop?.stop();
     if (run) {
       run.failure = failure(error, 'PREPARATION_FAILED', 'prepare'); run.error = run.failure.message;
       run.status = run.failure.code === 'INTERRUPTED' ? 'interrupted' : 'failed';
@@ -297,12 +319,14 @@ async function restartNext(run: Run, boot: string, progress: string, check: () =
   throw Error('Windows did not restart within 60 seconds');
 }
 
-const system = { inspect, assertDesktop, waitIdle, sleep, reboot, launch, startup, runtimePathsMatch };
+const system = { inspect, assertDesktop, holdDesktop, waitIdle, sleep, reboot, launch, startup, runtimePathsMatch };
 
 export async function execute(run: Run, userCheck: () => void, continuing = false, ops = system): Promise<boolean> {
+  let desktop: DesktopGuard | undefined;
   const check = () => {
     userCheck();
     if (fs.existsSync(detailPath(run.root, 'STOP'))) throw new BenchmarkError('INTERRUPTED', 'measurement', 'STOP requested');
+    desktop?.check();
   };
   let owned = !continuing;
   try {
@@ -366,6 +390,7 @@ export async function execute(run: Run, userCheck: () => void, continuing = fals
       assertFrozenPlan(run);
       const step = run.steps[run.next], current = ops.inspect();
       if (current.bootId !== info.bootId) throw Error('Boot changed during execution');
+      if (step.phase === 'warm') desktop ??= await ops.holdDesktop(run.toolRoot);
       const target = run.targets[step.target], profile = path.join(run.workRoot, 'profiles', step.id);
       const progress = describeStep(run.next);
       if (step.phase === 'cold' && run.lastBoot === current.bootId) await restartNext(run, current.bootId, progress, check, ops);
@@ -378,7 +403,12 @@ export async function execute(run: Run, userCheck: () => void, continuing = fals
       run.lastBoot = current.bootId;
       save(run);
       log(run, `Idle check complete. Starting ${progress}`);
+      if (desktop) {
+        await desktop.verify();
+        check();
+      }
       const sample = await ops.launch(target, step, profile, check, run.toolRoot);
+      if (desktop) await verifyWarmSample(sample, desktop, check);
       sample.raw.environment = idle;
       if (step.phase === 'cold') sample.raw.restart = { number: run.restartCount, bootId: current.bootId };
       try { await verifyInputs(run); }
@@ -386,6 +416,10 @@ export async function execute(run: Run, userCheck: () => void, continuing = fals
       writeNewJson(detailPath(run.root, 'samples', `${step.id}.json`), sample);
       if (!sample.valid) { check(); throw Error(sample.error ?? 'Invalid sample'); }
       run.next++;
+      if (desktop && run.steps[run.next]?.phase !== 'warm') {
+        await desktop.stop();
+        desktop = undefined;
+      }
       delete run.pendingStep;
       save(run);
       log(run, JSON.stringify(sample.metrics));
@@ -397,6 +431,7 @@ export async function execute(run: Run, userCheck: () => void, continuing = fals
     run.failure = failure(error, 'MEASUREMENT_FAILED', 'measurement'); run.error = run.failure.message;
     run.status = run.failure.code === 'INTERRUPTED' ? 'interrupted' : 'failed';
   } finally {
+    await desktop?.stop();
     if (owned) {
       await finalize(run, ops.startup);
       log(run, `Task ${run.status}${run.error ? ': ' + run.error : ''}`);
