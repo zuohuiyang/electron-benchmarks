@@ -177,6 +177,7 @@ export interface QueueRuntime extends Pick<Run, 'toolRoot' | 'toolManifest' | 'n
 }
 
 type DesktopGuard = Awaited<ReturnType<typeof holdDesktop>>;
+const watchOnlyMessage = 'Windows idle lock policy can apply. Desktop monitoring is active without power requests.';
 
 async function verifyWarmSample(sample: Sample, desktop: DesktopGuard, check: () => void): Promise<void> {
   try { await desktop.verify(); check(); }
@@ -225,7 +226,10 @@ export async function prepare(config: Config, check: () => void, runtime?: Queue
     else if (cold) freezeColdRuntime(run);
     else run.toolManifest = ['dist', 'harness', 'native'].flatMap(dir => manifest(path.join(TOOL_ROOT, dir)).map(entry => ({ ...entry, path: `${dir}/${entry.path}` })));
     check();
-    if (phases.includes('warm')) desktop = await holdDesktop(run.toolRoot);
+    if (phases.includes('warm')) {
+      desktop = await holdDesktop(run.toolRoot);
+      if (!desktop.holdingPower) log(run, watchOnlyMessage);
+    }
     for (const target of targets) {
       checkPreflight();
       log(run, `Copying runtime files for ${target.id}`);
@@ -390,7 +394,10 @@ export async function execute(run: Run, userCheck: () => void, continuing = fals
       assertFrozenPlan(run);
       const step = run.steps[run.next], current = ops.inspect();
       if (current.bootId !== info.bootId) throw Error('Boot changed during execution');
-      if (step.phase === 'warm') desktop ??= await ops.holdDesktop(run.toolRoot);
+      if (step.phase === 'warm' && !desktop) {
+        desktop = await ops.holdDesktop(run.toolRoot);
+        if (!desktop.holdingPower) log(run, watchOnlyMessage);
+      }
       const target = run.targets[step.target], profile = path.join(run.workRoot, 'profiles', step.id);
       const progress = describeStep(run.next);
       if (step.phase === 'cold' && run.lastBoot === current.bootId) await restartNext(run, current.bootId, progress, check, ops);

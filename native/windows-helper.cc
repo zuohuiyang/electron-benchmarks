@@ -92,9 +92,14 @@ static bool UnlockedDesktop() {
 
 static constexpr UINT kCheckDesktop = WM_APP;
 static constexpr UINT kControllerClosed = WM_APP + 1;
+static constexpr UINT kCheckIdlePolicy = WM_APP + 2;
 static bool session_interrupted = false;
 
 static LRESULT CALLBACK WatchSession(HWND window, UINT message, WPARAM event, LPARAM param) {
+  if (message == WM_SETTINGCHANGE) {
+    PostThreadMessageW(GetCurrentThreadId(), kCheckIdlePolicy, 0, 0);
+    return 0;
+  }
   if (message == WM_WTSSESSION_CHANGE) {
     if (event == WTS_SESSION_LOCK || event == WTS_CONSOLE_DISCONNECT ||
         event == WTS_REMOTE_DISCONNECT || event == WTS_SESSION_LOGOFF) {
@@ -106,6 +111,49 @@ static LRESULT CALLBACK WatchSession(HWND window, UINT message, WPARAM event, LP
     return 0;
   }
   return DefWindowProcW(window, message, event, param);
+}
+
+static bool TimeoutPolicy(HKEY root, const wchar_t* key, const wchar_t* name) {
+  DWORD timeout{}, size = sizeof(timeout);
+  const LSTATUS status = RegGetValueW(root, key, name, RRF_RT_REG_DWORD, nullptr, &timeout, &size);
+  if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return false;
+  return status != ERROR_SUCCESS || size != sizeof(timeout) || timeout != 0;
+}
+
+static bool HasIdlePolicy() {
+  // A display request can suppress the same idle signal used by sign-in policies.
+  if (TimeoutPolicy(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+                    L"InactivityTimeoutSecs")) return true;
+  const wchar_t* device_lock = L"SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\DeviceLock";
+  if (TimeoutPolicy(HKEY_LOCAL_MACHINE, device_lock, L"MaxInactivityTimeDeviceLock") ||
+      TimeoutPolicy(HKEY_LOCAL_MACHINE, device_lock, L"MaxInactivityTimeDeviceLockWithExternalDisplay")) return true;
+
+  const wchar_t* screen_saver = L"Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop";
+  for (const wchar_t* name : { L"ScreenSaveActive", L"ScreenSaverIsSecure", L"ScreenSaveTimeOut", L"SCRNSAVE.EXE" }) {
+    DWORD size{};
+    const LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, screen_saver, name, RRF_RT_ANY, nullptr, nullptr, &size);
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return true;
+  }
+  return false;
+}
+
+static HANDLE RequestAwake() {
+  wchar_t reason[] = L"Electron Benchmarks visible warm startup";
+  REASON_CONTEXT context{};
+  context.Version = POWER_REQUEST_CONTEXT_VERSION;
+  context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+  context.Reason.SimpleReasonString = reason;
+  HANDLE request = PowerCreateRequest(&context);
+  if (request == INVALID_HANDLE_VALUE) {
+    std::fprintf(stderr, "Could not create the benchmark power request (%lu).\n", GetLastError());
+    return nullptr;
+  }
+  const BOOL display = PowerSetRequest(request, PowerRequestDisplayRequired);
+  if (display && PowerSetRequest(request, PowerRequestSystemRequired)) return request;
+  std::fprintf(stderr, "Could not acquire the benchmark power request (%lu).\n", GetLastError());
+  if (display) PowerClearRequest(request, PowerRequestDisplayRequired);
+  CloseHandle(request);
+  return nullptr;
 }
 
 static int HoldDesktop() {
@@ -125,58 +173,52 @@ static int HoldDesktop() {
   }
   if (!UnlockedDesktop()) return 1;
 
-  wchar_t reason[] = L"Electron Benchmarks visible warm startup";
-  REASON_CONTEXT context{};
-  context.Version = POWER_REQUEST_CONTEXT_VERSION;
-  context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
-  context.Reason.SimpleReasonString = reason;
-  HANDLE request = PowerCreateRequest(&context);
-  if (request == INVALID_HANDLE_VALUE) {
-    std::fprintf(stderr, "Could not create the benchmark power request (%lu).\n", GetLastError());
-    return 1;
-  }
-  const BOOL display = PowerSetRequest(request, PowerRequestDisplayRequired);
-  const BOOL system = display && PowerSetRequest(request, PowerRequestSystemRequired);
-  int result = 1;
-  if (!system) {
-    std::fprintf(stderr, "Could not acquire the benchmark power request (%lu).\n", GetLastError());
-  } else {
-    // The controller owns the pipe's write end. Normal shutdown and a killed
-    // controller both close it, even while this thread waits for WTS events.
-    std::thread([thread = GetCurrentThreadId()] {
-      char command{};
-      DWORD bytes{};
-      while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &command, 1, &bytes, nullptr) && bytes == 1) {
-        if (!PostThreadMessageW(thread, kCheckDesktop, 0, 0)) break;
-      }
-      // A stuck WTS query must not keep the power request after the pipe closes.
-      HANDLE main = OpenThread(SYNCHRONIZE, FALSE, thread);
-      if (!main || !PostThreadMessageW(thread, kControllerClosed, 0, 0) ||
-          WaitForSingleObject(main, 3000) != WAIT_OBJECT_0) {
-        TerminateProcess(GetCurrentProcess(), 1);
-      }
-      if (main) CloseHandle(main);
-    }).detach();
-    std::puts("ready");
-    std::fflush(stdout);
-    MSG message{};
-    BOOL received{};
-    while ((received = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-      if (session_interrupted) break;
-      if (message.message == kControllerClosed) { result = 0; break; }
-      if (message.message == kCheckDesktop) {
-        if (!UnlockedDesktop()) break;
-        std::puts("unlocked");
-        std::fflush(stdout);
-      } else {
-        DispatchMessageW(&message);
-      }
+  const bool watch_only = HasIdlePolicy();
+  HANDLE request = watch_only ? nullptr : RequestAwake();
+  if (!watch_only && !request) return 1;
+
+  // The controller owns the pipe's write end. Normal shutdown and a killed
+  // controller both close it, even while this thread waits for WTS events.
+  std::thread([thread = GetCurrentThreadId()] {
+    char command{};
+    DWORD bytes{};
+    while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &command, 1, &bytes, nullptr) && bytes == 1) {
+      if (!PostThreadMessageW(thread, kCheckDesktop, 0, 0)) break;
     }
-    if (received == 0) result = static_cast<int>(message.wParam);
+    // A stuck WTS query must not keep the power request after the pipe closes.
+    HANDLE main = OpenThread(SYNCHRONIZE, FALSE, thread);
+    if (!main || !PostThreadMessageW(thread, kControllerClosed, 0, 0) ||
+        WaitForSingleObject(main, 3000) != WAIT_OBJECT_0) {
+      TerminateProcess(GetCurrentProcess(), 1);
+    }
+    if (main) CloseHandle(main);
+  }).detach();
+  std::puts(watch_only ? "watching" : "ready");
+  std::fflush(stdout);
+  int result = 1;
+  MSG message{};
+  BOOL received{};
+  while ((received = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+    if (session_interrupted) break;
+    if (message.message == kControllerClosed) { result = 0; break; }
+    if (request && (message.message == kCheckDesktop || message.message == kCheckIdlePolicy) && HasIdlePolicy()) {
+      std::fputs("Windows idle lock policy changed during warm startup. The power requests were released.\n", stderr);
+      break;
+    }
+    if (message.message == kCheckDesktop) {
+      if (!UnlockedDesktop()) break;
+      std::puts("unlocked");
+      std::fflush(stdout);
+    } else {
+      DispatchMessageW(&message);
+    }
   }
-  if (system) PowerClearRequest(request, PowerRequestSystemRequired);
-  if (display) PowerClearRequest(request, PowerRequestDisplayRequired);
-  CloseHandle(request);
+  if (received == 0) result = static_cast<int>(message.wParam);
+  if (request) {
+    PowerClearRequest(request, PowerRequestSystemRequired);
+    PowerClearRequest(request, PowerRequestDisplayRequired);
+    CloseHandle(request);
+  }
   WTSUnRegisterSessionNotification(window);
   DestroyWindow(window);
   return result;

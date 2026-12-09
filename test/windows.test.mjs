@@ -8,7 +8,7 @@ import path from 'node:path';
 import { holdDesktop, powershell, updateStartupEntry, waitForIdleReadings } from '../dist/windows.js';
 
 test('desktop guard waits for readiness, can be reopened, and closes its helper on EOF', async () => {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (const mode of ['ready', 'watching', 'ready']) {
     let helper;
     const desktop = await holdDesktop(undefined, (_file, args, options) => {
       assert.deepEqual(args, ['--hold-desktop']);
@@ -16,11 +16,14 @@ test('desktop guard waits for readiness, can be reopened, and closes its helper 
       helper = spawn(process.execPath, ['-e', `
         process.stdin.on('data', () => console.log('unlocked'));
         process.stdin.on('end', () => { process.exitCode = 0; });
-        console.log('ready');
+        console.log('${mode}');
       `], options);
       return helper;
     });
-    try { await desktop.verify(); }
+    try {
+      assert.equal(desktop.holdingPower, mode === 'ready');
+      await desktop.verify();
+    }
     finally { await desktop.stop(); }
     assert.equal(helper.exitCode, 0);
   }
