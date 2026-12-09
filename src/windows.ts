@@ -41,19 +41,19 @@ export async function holdDesktop(root = TOOL_ROOT, spawnHelper = spawn) {
     resolve();
   }));
   const check = () => { if (problem) throw problem; };
-  const expect = async (expected: string, query = false) => {
+  const expect = async (expected: string[], query = false) => {
     check();
-    await new Promise<void>((resolve, reject) => {
-      const complete = (error?: Error) => {
+    return new Promise<string>((resolve, reject) => {
+      const complete = (response: string | Error) => {
         clearTimeout(timer);
         replies.off('line', onLine);
         child.off('close', onClose);
-        if (error) { problem ??= error; reject(problem); }
-        else resolve();
+        if (response instanceof Error) { problem ??= response; reject(problem); }
+        else resolve(response);
       };
-      const onLine = (line: string) => complete(line === expected ? undefined : Error('Unexpected Windows desktop guard response.'));
+      const onLine = (line: string) => complete(expected.includes(line) ? line : Error('Unexpected Windows desktop guard response.'));
       const onClose = () => complete(problem ?? Error('Windows desktop guard closed before responding.'));
-      const timer = setTimeout(() => complete(Error(`Windows desktop guard timed out waiting for "${expected}".`)), 10_000);
+      const timer = setTimeout(() => complete(Error('Windows desktop guard timed out waiting for a response.')), 10_000);
       replies.once('line', onLine);
       child.once('close', onClose);
       if (query) child.stdin.write('?');
@@ -67,9 +67,10 @@ export async function holdDesktop(root = TOOL_ROOT, spawnHelper = spawn) {
     try { await closed; }
     finally { clearTimeout(timer); }
   };
-  try { await expect('ready'); }
+  let holdingPower: boolean;
+  try { holdingPower = await expect(['ready', 'watching']) === 'ready'; }
   catch (error) { await stop(); throw error; }
-  return { check, verify: () => expect('unlocked', true), stop };
+  return { holdingPower, check, verify: async () => { await expect(['unlocked'], true); }, stop };
 }
 
 export function systemCpu(a: NativeInfo, b: NativeInfo): number {

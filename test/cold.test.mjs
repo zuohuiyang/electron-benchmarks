@@ -64,6 +64,7 @@ function coldRun(t, selector = 'startup:cold', deploy = false) {
       desktop.push('start');
       const check = () => assert.equal(holdingDesktop, true);
       return {
+        holdingPower: true,
         check,
         async verify() { check(); desktop.push('verify'); },
         async stop() { check(); holdingDesktop = false; desktop.push('stop'); }
@@ -141,6 +142,7 @@ test('a session lock detected after warm launch invalidates its sample and relea
     let locked = false;
     return {
       ...guard,
+      holdingPower: false,
       async verify() {
         await verify();
         if (desktop.filter(event => event === 'verify').length === 2) locked = true;
@@ -160,6 +162,7 @@ test('a session lock detected after warm launch invalidates its sample and relea
   const sample = JSON.parse(fs.readFileSync(detailPath(run.root, 'samples', run.steps[0].id + '.json')));
   assert.equal(sample.valid, false);
   assert.deepEqual(sample.metrics, {});
+  assert.match(fs.readFileSync(detailPath(run.root, 'logs', 'events.ndjson'), 'utf8'), /idle lock policy can apply/);
 });
 
 test('a live continuation keeps ownership; an abandoned claim honors STOP and cleans up', async t => {
