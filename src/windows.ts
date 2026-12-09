@@ -1,4 +1,5 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import os from 'node:os';
@@ -22,6 +23,55 @@ export function assertDesktop(info: NativeInfo): void {
   if (info.desktop !== 'Default' || info.sessionId === 0 || info.interactiveSessions !== 1 || !info.userSid) throw Error('An unlocked, exclusive interactive Windows desktop is required. Sign out other users.');
   assertPriority(info);
 }
+
+export async function holdDesktop(root = TOOL_ROOT, spawnHelper = spawn) {
+  const child = spawnHelper(helperPath(root), ['--hold-desktop'], {
+    detached: true, windowsHide: true, stdio: 'pipe'
+  });
+  const replies = createInterface({ input: child.stdout });
+  let stderr = '', problem: Error | undefined, stopping = false;
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.on('error', error => { problem ??= error; });
+  // EOF normally releases the request. A failed write can occur if WTS has
+  // already ended the helper, so use its exit and stderr for the diagnosis.
+  child.stdin.on('error', () => {});
+  const closed = new Promise<void>(resolve => child.once('close', (code, signal) => {
+    if (!stopping) problem ??= Error(stderr.trim() || `Windows desktop guard exited (${signal ?? code}).`);
+    replies.close();
+    resolve();
+  }));
+  const check = () => { if (problem) throw problem; };
+  const expect = async (expected: string, query = false) => {
+    check();
+    await new Promise<void>((resolve, reject) => {
+      const complete = (error?: Error) => {
+        clearTimeout(timer);
+        replies.off('line', onLine);
+        child.off('close', onClose);
+        if (error) { problem ??= error; reject(problem); }
+        else resolve();
+      };
+      const onLine = (line: string) => complete(line === expected ? undefined : Error('Unexpected Windows desktop guard response.'));
+      const onClose = () => complete(problem ?? Error('Windows desktop guard closed before responding.'));
+      const timer = setTimeout(() => complete(Error(`Windows desktop guard timed out waiting for "${expected}".`)), 10_000);
+      replies.once('line', onLine);
+      child.once('close', onClose);
+      if (query) child.stdin.write('?');
+    });
+  };
+  const stop = async () => {
+    if (stopping) return closed;
+    stopping = true;
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill(), 5_000);
+    try { await closed; }
+    finally { clearTimeout(timer); }
+  };
+  try { await expect('ready'); }
+  catch (error) { await stop(); throw error; }
+  return { check, verify: () => expect('unlocked', true), stop };
+}
+
 export function systemCpu(a: NativeInfo, b: NativeInfo): number {
   const total = BigInt(b.kernelTime) - BigInt(a.kernelTime) + BigInt(b.userTime) - BigInt(a.userTime);
   const idle = BigInt(b.idleTime) - BigInt(a.idleTime);

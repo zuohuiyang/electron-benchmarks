@@ -10,6 +10,7 @@
 #include <intrin.h>
 #include <string>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using QueryProcess = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -71,6 +72,116 @@ static DWORD Sessions() {
   return users;
 }
 
+static bool UnlockedDesktop() {
+  LPWSTR data{};
+  DWORD bytes{};
+  if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+                                    WTSSessionInfoEx, &data, &bytes)) {
+    std::fprintf(stderr, "Could not query Windows session lock state (%lu).\n", GetLastError());
+    return false;
+  }
+  const auto* info = reinterpret_cast<const WTSINFOEXW*>(data);
+  const LONG flags = bytes >= sizeof(*info) && info->Level == 1
+      ? info->Data.WTSInfoExLevel1.SessionFlags : -1;
+  WTSFreeMemory(data);
+  if (flags == WTS_SESSIONSTATE_UNLOCK && Desktop()) return true;
+  std::fputs(flags == WTS_SESSIONSTATE_LOCK ? "Windows session is locked.\n"
+      : "Could not verify an unlocked Windows input desktop.\n", stderr);
+  return false;
+}
+
+static constexpr UINT kCheckDesktop = WM_APP;
+static constexpr UINT kControllerClosed = WM_APP + 1;
+static bool session_interrupted = false;
+
+static LRESULT CALLBACK WatchSession(HWND window, UINT message, WPARAM event, LPARAM param) {
+  if (message == WM_WTSSESSION_CHANGE) {
+    if (event == WTS_SESSION_LOCK || event == WTS_CONSOLE_DISCONNECT ||
+        event == WTS_REMOTE_DISCONNECT || event == WTS_SESSION_LOGOFF) {
+      session_interrupted = true;
+      std::fputs(event == WTS_SESSION_LOCK ? "Windows session locked during warm startup.\n"
+          : "Windows session disconnected or logged off during warm startup.\n", stderr);
+      PostQuitMessage(1);
+    }
+    return 0;
+  }
+  return DefWindowProcW(window, message, event, param);
+}
+
+static int HoldDesktop() {
+  WNDCLASSW window_class{};
+  window_class.lpfnWndProc = WatchSession;
+  window_class.hInstance = GetModuleHandleW(nullptr);
+  window_class.lpszClassName = L"ElectronBenchmarksSessionWatch";
+  if (!RegisterClassW(&window_class)) {
+    std::fprintf(stderr, "Could not register the desktop guard window (%lu).\n", GetLastError());
+    return 1;
+  }
+  HWND window = CreateWindowW(window_class.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
+      nullptr, nullptr, window_class.hInstance, nullptr);
+  if (!window || !WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION)) {
+    std::fprintf(stderr, "Could not watch Windows session changes (%lu).\n", GetLastError());
+    return 1;
+  }
+  if (!UnlockedDesktop()) return 1;
+
+  wchar_t reason[] = L"Electron Benchmarks visible warm startup";
+  REASON_CONTEXT context{};
+  context.Version = POWER_REQUEST_CONTEXT_VERSION;
+  context.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+  context.Reason.SimpleReasonString = reason;
+  HANDLE request = PowerCreateRequest(&context);
+  if (request == INVALID_HANDLE_VALUE) {
+    std::fprintf(stderr, "Could not create the benchmark power request (%lu).\n", GetLastError());
+    return 1;
+  }
+  const BOOL display = PowerSetRequest(request, PowerRequestDisplayRequired);
+  const BOOL system = display && PowerSetRequest(request, PowerRequestSystemRequired);
+  int result = 1;
+  if (!system) {
+    std::fprintf(stderr, "Could not acquire the benchmark power request (%lu).\n", GetLastError());
+  } else {
+    // The controller owns the pipe's write end. Normal shutdown and a killed
+    // controller both close it, even while this thread waits for WTS events.
+    std::thread([thread = GetCurrentThreadId()] {
+      char command{};
+      DWORD bytes{};
+      while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), &command, 1, &bytes, nullptr) && bytes == 1) {
+        if (!PostThreadMessageW(thread, kCheckDesktop, 0, 0)) break;
+      }
+      // A stuck WTS query must not keep the power request after the pipe closes.
+      HANDLE main = OpenThread(SYNCHRONIZE, FALSE, thread);
+      if (!main || !PostThreadMessageW(thread, kControllerClosed, 0, 0) ||
+          WaitForSingleObject(main, 3000) != WAIT_OBJECT_0) {
+        TerminateProcess(GetCurrentProcess(), 1);
+      }
+      if (main) CloseHandle(main);
+    }).detach();
+    std::puts("ready");
+    std::fflush(stdout);
+    MSG message{};
+    BOOL received{};
+    while ((received = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+      if (session_interrupted) break;
+      if (message.message == kControllerClosed) { result = 0; break; }
+      if (message.message == kCheckDesktop) {
+        if (!UnlockedDesktop()) break;
+        std::puts("unlocked");
+        std::fflush(stdout);
+      } else {
+        DispatchMessageW(&message);
+      }
+    }
+    if (received == 0) result = static_cast<int>(message.wParam);
+  }
+  if (system) PowerClearRequest(request, PowerRequestSystemRequired);
+  if (display) PowerClearRequest(request, PowerRequestDisplayRequired);
+  CloseHandle(request);
+  WTSUnRegisterSessionNotification(window);
+  DestroyWindow(window);
+  return result;
+}
+
 static uint64_t Value(FILETIME value) {
   return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
 }
@@ -111,9 +222,10 @@ static int ObserveCpu(const wchar_t* pid_list) {
   std::printf("]}\n"); return 0;
 }
 
-// Read-only post-endpoint helper: common Windows QPC + precise FILETIME bridge.
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 2 && std::wcscmp(argv[1], L"--hold-desktop") == 0) return HoldDesktop();
   if (argc == 3 && std::wcscmp(argv[1], L"--observe-cpu") == 0) return ObserveCpu(argv[2]);
+  // Read-only inspection: common Windows QPC + precise FILETIME bridge.
   const DWORD pid = argc == 2 ? static_cast<DWORD>(std::wcstoul(argv[1], nullptr, 10)) : GetCurrentProcessId();
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process) return 1;
