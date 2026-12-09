@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.6](https://github.com/zuohuiyang/electron-benchmarks/releases/tag/v0.2.6) · 2026-12-09
+
+- Keep Windows awake during visible warm startup when policy allows it. Release the temporary power requests when the warm phase finishes, fails, or is cancelled.
+- Watch for session lock and disconnect. Leave idle behavior to Windows when a lock or screen-saver policy is configured, and exclude affected samples from startup results.
+
 ## [0.2.5](https://github.com/zuohuiyang/electron-benchmarks/releases/tag/v0.2.5) · 2026-11-14
 
 - Preserve raw Electron stderr in every sample for diagnostics. Startup samples use structured startup events and exit status for validation. CPU and memory samples use observed metrics and exit status.
